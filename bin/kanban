@@ -35,6 +35,7 @@ log_warn()    { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
 # =============================================================================
 
 # shellcheck disable=SC2310  # deps_met/find_ticket return values are handled correctly
+readonly KANBAN_VERSION="1.2.0"
 readonly KANBAN_DIR="${PWD}/.kanban/work"
 readonly LANES=(backlog ready doing "done")
 readonly COL_WIDTH=22
@@ -50,6 +51,7 @@ kanban - Simple filesystem-based kanban board
 Usage: kanban <command> [arguments]
 
 Commands:
+    version             Show kanban version
     init                Create .kanban folder structure in current directory
     board               Show the board overview
     list [lane]         List tickets in a lane (or all lanes)
@@ -152,6 +154,10 @@ deps_met() {
 # =============================================================================
 # Commands
 # =============================================================================
+
+cmd_version() {
+    echo "kanban ${KANBAN_VERSION}"
+}
 
 # Initialize the .kanban folder structure in the current directory
 cmd_init() {
@@ -385,6 +391,7 @@ main() {
     shift
 
     case "${cmd}" in
+        version)   cmd_version ;;
         init)      cmd_init ;;
         board)     cmd_board ;;
         list)      cmd_list "$@" ;;
