@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+#
+# kanban - Simple filesystem-based kanban board for Claude Code agents
+#
+# Usage: kanban <command> [arguments]
+#
+
+set -euo pipefail
+
+# =============================================================================
+# Colors and Logging
+# =============================================================================
+
+if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+    readonly RED='\033[0;31m'
+    readonly GREEN='\033[0;32m'
+    readonly YELLOW='\033[0;33m'
+    readonly BLUE='\033[0;34m'
+    readonly NC='\033[0m'
+else
+    readonly RED=''
+    readonly GREEN=''
+    readonly YELLOW=''
+    readonly BLUE=''
+    readonly NC=''
+fi
+
+die()         { echo -e "${RED}[ERROR]${NC} $1" >&2; exit "${2:-1}"; }
+log_info()    { echo -e "${BLUE}[INFO]${NC} $1" >&2; }
+log_success() { echo -e "${GREEN}[OK]${NC} $1" >&2; }
+log_warn()    { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
+
+# =============================================================================
+# Config
+# =============================================================================
+
+# shellcheck disable=SC2310  # deps_met/find_ticket return values are handled correctly
+readonly KANBAN_DIR="${PWD}/.kanban/work"
+readonly LANES=(backlog ready doing "done")
+readonly COL_WIDTH=22
+
+# =============================================================================
+# Usage
+# =============================================================================
+
+usage() {
+    cat <<EOF
+kanban - Simple filesystem-based kanban board
+
+Usage: kanban <command> [arguments]
+
+Commands:
+    board               Show the board overview
+    list [lane]         List tickets in a lane (or all lanes)
+    show <id>           Show ticket details
+    next                Show the next actionable ticket (ready + deps met)
+    start <id>          Move ticket to doing
+    done <id>           Mark ticket as done (auto-promotes backlog tickets)
+    move <id> <lane>    Move ticket to any lane
+
+Lanes: backlog, ready, doing, done
+
+EOF
+}
+
+# =============================================================================
+# Frontmatter helpers
+# =============================================================================
+
+# Extract a single field value from YAML frontmatter
+# Arguments:
+#   $1 - file path
+#   $2 - field name
+# Outputs:
+#   Field value to stdout
+get_field() {
+    local file="${1}"
+    local field="${2}"
+    awk 'BEGIN{fm=0} /^---$/{fm++; next} fm==1{print}' "${file}" \
+        | grep "^${field}:" \
+        | head -1 \
+        | sed "s/^${field}: *//"
+}
+
+# Output dependency ids, one per line
+# Arguments:
+#   $1 - file path
+# Outputs:
+#   One dep id per line, or nothing if no deps
+get_deps() {
+    local file="${1}"
+    local raw
+    raw="$(get_field "${file}" "depends_on")"
+    [[ -z "${raw}" || "${raw}" == "[]" ]] && return 0
+    # Strip brackets, split on commas, trim whitespace
+    echo "${raw}" | tr -d '[]' | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$'
+}
+
+# =============================================================================
+# Ticket lookup
+# =============================================================================
+
+# Find a ticket file by id (searches all lanes)
+# Arguments:
+#   $1 - ticket id
+# Outputs:
+#   Full path to ticket file
+# Returns:
+#   0 if found, 1 otherwise
+find_ticket() {
+    local id="${1}"
+    local lane
+    for lane in "${LANES[@]}"; do
+        local path="${KANBAN_DIR}/${lane}/${id}.md"
+        if [[ -f "${path}" ]]; then
+            echo "${path}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Get the lane name for a ticket
+# Arguments:
+#   $1 - ticket id
+# Outputs:
+#   Lane name
+get_lane() {
+    local id="${1}"
+    local path
+    path="$(find_ticket "${id}")"
+    basename "$(dirname "${path}")"
+}
+
+# Check if all dependencies for a ticket are in done
+# Arguments:
+#   $1 - file path
+# Returns:
+#   0 if all deps met (or no deps), 1 otherwise
+deps_met() {
+    local file="${1}"
+    local dep
+    # shellcheck disable=SC2312
+    while IFS= read -r dep; do
+        [[ -z "${dep}" ]] && continue
+        [[ -f "${KANBAN_DIR}/done/${dep}.md" ]] || return 1
+    done < <(get_deps "${file}")
+    return 0
+}
+
+# =============================================================================
+# Commands
+# =============================================================================
+
+# Display the kanban board
+cmd_board() {
+    local sep
+    sep="$(printf '%*s' "${COL_WIDTH}" '' | tr ' ' '─')"
+
+    echo ""
+
+    # Header row
+    local header=""
+    local lane cnt label
+    for lane in "${LANES[@]}"; do
+        # shellcheck disable=SC2312
+        cnt=$(find "${KANBAN_DIR}/${lane}" -name "*.md" 2>/dev/null | wc -l | tr -d ' ')
+        label="$(echo "${lane}" | tr '[:lower:]' '[:upper:]') (${cnt})"
+        header="${header}$(printf "%-${COL_WIDTH}s  " "${label}")"
+    done
+    # shellcheck disable=SC2154
+    echo -e "${BLUE}${header}${NC}"
+
+    # Separator row
+    local sep_row=""
+    for lane in "${LANES[@]}"; do
+        sep_row="${sep_row}${sep}  "
+    done
+    echo "${sep_row}"
+
+    # Find max ticket count across lanes
+    local max=0
+    for lane in "${LANES[@]}"; do
+        # shellcheck disable=SC2312
+        cnt=$(find "${KANBAN_DIR}/${lane}" -name "*.md" 2>/dev/null | wc -l | tr -d ' ')
+        [[ "${cnt}" -gt "${max}" ]] && max="${cnt}"
+    done
+
+    # Print one row per ticket slot
+    local i row ticket file
+    for ((i=1; i<=max; i++)); do
+        row=""
+        for lane in "${LANES[@]}"; do
+            # shellcheck disable=SC2312
+            file=$(find "${KANBAN_DIR}/${lane}" -name "*.md" 2>/dev/null | sort | sed -n "${i}p")
+            if [[ -n "${file}" ]]; then
+                ticket=$(basename "${file}" .md)
+            else
+                ticket=""
+            fi
+            row="${row}$(printf "%-${COL_WIDTH}s  " "${ticket}")"
+        done
+        echo "${row}"
+    done
+    echo ""
+}
+
+# List tickets in one or all lanes
+# Arguments:
+#   $1 - lane name, or "all" (default)
+cmd_list() {
+    local lane="${1:-all}"
+    local lane_name
+    if [[ "${lane}" == "all" ]]; then
+        for lane_name in "${LANES[@]}"; do
+            local has_tickets=false
+            # shellcheck disable=SC2312
+            while IFS= read -r f; do
+                if [[ "${has_tickets}" == "false" ]]; then
+                    # shellcheck disable=SC2154
+                    echo -e "${YELLOW}[${lane_name}]${NC}"
+                    has_tickets=true
+                fi
+                basename "${f}" .md
+            done < <(find "${KANBAN_DIR}/${lane_name}" -name "*.md" 2>/dev/null | sort)
+        done
+    else
+        # shellcheck disable=SC2312
+        while IFS= read -r f; do
+            basename "${f}" .md
+        done < <(find "${KANBAN_DIR}/${lane}" -name "*.md" 2>/dev/null | sort)
+    fi
+}
+
+# Show ticket details
+# Arguments:
+#   $1 - ticket id
+cmd_show() {
+    [[ $# -eq 0 ]] && die "Usage: kanban show <id>"
+    local id="${1}"
+    local path
+    # shellcheck disable=SC2310
+    if ! path="$(find_ticket "${id}")"; then
+        die "Ticket not found: ${id}"
+    fi
+    local lane
+    lane="$(get_lane "${id}")"
+
+    # shellcheck disable=SC2154
+    echo -e "${BLUE}[${lane}]${NC} ${id}"
+    echo "─────────────────────────────────────"
+    cat "${path}"
+}
+
+# Output the id of the next actionable ticket (in ready, deps met)
+cmd_next() {
+    local found=false
+    local f
+    # shellcheck disable=SC2312
+    while IFS= read -r f; do
+        # shellcheck disable=SC2310
+        if deps_met "${f}"; then
+            basename "${f}" .md
+            found=true
+            break
+        fi
+    done < <(find "${KANBAN_DIR}/ready" -name "*.md" 2>/dev/null | sort)
+
+    if [[ "${found}" == "false" ]]; then
+        log_warn "No actionable tickets in ready"
+        return 1
+    fi
+}
+
+# Move a ticket to a lane
+# Arguments:
+#   $1 - ticket id
+#   $2 - target lane
+cmd_move() {
+    [[ $# -lt 2 ]] && die "Usage: kanban move <id> <lane>"
+    local id="${1}"
+    local target="${2}"
+
+    local valid=false
+    local lane
+    for lane in "${LANES[@]}"; do
+        [[ "${lane}" == "${target}" ]] && valid=true
+    done
+    [[ "${valid}" == "false" ]] && die "Invalid lane: ${target}. Valid: ${LANES[*]}"
+
+    local path
+    # shellcheck disable=SC2310
+    if ! path="$(find_ticket "${id}")"; then
+        die "Ticket not found: ${id}"
+    fi
+    local current
+    current="$(get_lane "${id}")"
+
+    if [[ "${current}" == "${target}" ]]; then
+        log_warn "${id} is already in ${target}"
+        return 0
+    fi
+
+    mv "${path}" "${KANBAN_DIR}/${target}/${id}.md"
+    log_success "${id}: ${current} → ${target}"
+
+    # Auto-promote backlog tickets whose deps are now fully met
+    if [[ "${target}" == "done" ]]; then
+        local f bid
+        # shellcheck disable=SC2312
+        while IFS= read -r f; do
+            bid="$(basename "${f}" .md)"
+            # shellcheck disable=SC2310
+            if deps_met "${f}"; then
+                mv "${f}" "${KANBAN_DIR}/ready/${bid}.md"
+                log_info "Auto-promoted ${bid} → ready"
+            fi
+        done < <(find "${KANBAN_DIR}/backlog" -name "*.md" 2>/dev/null | sort)
+    fi
+}
+
+# Move ticket to doing
+# Arguments:
+#   $1 - ticket id
+cmd_start() {
+    [[ $# -eq 0 ]] && die "Usage: kanban start <id>"
+    cmd_move "${1}" "doing"
+}
+
+# Move ticket to done (with auto-promote)
+# Arguments:
+#   $1 - ticket id
+cmd_done() {
+    [[ $# -eq 0 ]] && die "Usage: kanban done <id>"
+    cmd_move "${1}" "done"
+}
+
+# =============================================================================
+# Main
+# =============================================================================
+
+main() {
+    [[ $# -eq 0 ]] && { usage; exit 0; }
+
+    local cmd="${1}"
+    shift
+
+    case "${cmd}" in
+        board)     cmd_board ;;
+        list)      cmd_list "$@" ;;
+        show)      cmd_show "$@" ;;
+        next)      cmd_next ;;
+        start)     cmd_start "$@" ;;
+        "done")    cmd_done "$@" ;;
+        move)      cmd_move "$@" ;;
+        -h|--help) usage ;;
+        *) die "Unknown command: ${cmd}. Use 'kanban --help' for usage." ;;
+    esac
+}
+
+main "$@"
