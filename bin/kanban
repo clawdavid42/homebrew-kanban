@@ -50,6 +50,7 @@ kanban - Simple filesystem-based kanban board
 Usage: kanban <command> [arguments]
 
 Commands:
+    init                Create .kanban folder structure in current directory
     board               Show the board overview
     list [lane]         List tickets in a lane (or all lanes)
     show <id>           Show ticket details
@@ -151,6 +152,44 @@ deps_met() {
 # =============================================================================
 # Commands
 # =============================================================================
+
+# Initialize the .kanban folder structure in the current directory
+cmd_init() {
+    if [[ -d "${KANBAN_DIR}" ]]; then
+        log_warn ".kanban already exists at ${KANBAN_DIR}"
+        return 0
+    fi
+
+    local lane
+    for lane in "${LANES[@]}"; do
+        mkdir -p "${KANBAN_DIR}/${lane}"
+        touch "${KANBAN_DIR}/${lane}/.gitkeep"
+    done
+
+    # Create a sample backlog ticket
+    cat > "${KANBAN_DIR}/backlog/SETUP-001.md" <<'TICKET'
+---
+title: Document project setup and onboarding steps
+priority: low
+depends_on: []
+---
+
+## Goal
+
+Ensure any new contributor (or AI agent) can get up and running quickly.
+
+## Tasks
+
+- [ ] Verify README covers prerequisites and install steps
+- [ ] Document how to run, test, and build the project
+- [ ] Add any environment variable or config file requirements
+- [ ] Note common gotchas or troubleshooting tips
+TICKET
+
+    log_success "Initialized .kanban board at ${KANBAN_DIR}"
+    log_info "Sample ticket created: SETUP-001 (backlog)"
+    log_info "Run 'kanban board' to see your board"
+}
 
 # Display the kanban board
 cmd_board() {
@@ -346,6 +385,7 @@ main() {
     shift
 
     case "${cmd}" in
+        init)      cmd_init ;;
         board)     cmd_board ;;
         list)      cmd_list "$@" ;;
         show)      cmd_show "$@" ;;
